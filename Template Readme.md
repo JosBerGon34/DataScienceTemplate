@@ -1,27 +1,20 @@
-# Data Science Workflows Template
-
-Reusable, cross-platform project template for **Data Science, ML/analytics pipelines, interactive web apps (`Dash` / `Flask` / `FastAPI`), and structured self-learning (`contextknowledge/`)**.
-
 ## Repository Structure
 
 ```markdown
 # Data Science Workflows Template
-
 Reusable, cross-platform project template for **Data Science, ML/analytics pipelines, interactive web apps (`Dash` / `Flask` / `FastAPI`), and structured self-learning (`contextknowledge/`)**.
-
 ## Repository Structure
-
 <repo-root>/
 ├── background/
 │   ├── Sheets/                 # Cheat sheets and quick references
 │   ├── manuals/                # Operational and environment manuals
 │   └── theory/                 # Reference theory notes (*.md) used as baseline
 ├── contextknowledge/
-│   ├── iterador.py             # Compact context & prompt generator
+│   ├── iterador.py             # Compact context & Master Theory prompt generator
 │   ├── personalprofile.md      # User background, habits, and career goals
-│   ├── systemprompt.md         # Instructions for cloud AI gap analysis
-│   ├── owncontext/             # Nested own repo/branch to audit or compare
-│   └── othercontext/           # Nested external/reference repo to learn from
+│   ├── systemprompt.md         # Instructions for indexed differential theory synthesis
+│   ├── owncontext/             # Default folder for own repo/branch to audit
+│   └── othercontext/           # Default folder for external/reference repo to learn from
 ├── docs/                       # Documentation (GitHub Pages compatible)
 ├── notebooks/                  # Step notebooks (starting from 00_ProjectTemplate.ipynb)
 ├── persisted/
@@ -46,6 +39,7 @@ Reusable, cross-platform project template for **Data Science, ML/analytics pipel
 └── pyproject.toml              # Dependencies grouped by workflow extras
 
 ```
+
 
 
 
@@ -116,61 +110,74 @@ Check that Python, JupyterLab, and the registered kernel point to `.venv-core`:
 When opening notebooks in `notebooks/`, select your registered kernel (e.g., `ds-core`) and anchor paths using `src/paths.py`.
 
 
-## 2. Using `contextknowledge/` for Self-Learning & Gap Analysis
+## 2. Using `contextknowledge/` for Self-Learning & Differential Theory
 
-`contextknowledge/` turns any repository or branch into a **compact Markdown context + differential theory prompt** for a cloud LLM, comparing what is in the target repository against what you already have documented in `background/theory/*.md`.
+`contextknowledge/` converts any repository, branch, or subfolder into a **compact Markdown context + indexed Master Theory prompt** for a cloud LLM, comparing the code and data patterns in the target source against your existing notes in `background/theory/*.md`.
 
-### How Each File Works
+### Core Components
 
-- **`contextknowledge/personalprofile.md`:** Describes your technical background, working style, current strengths, and career/learning goals so the AI calibrates depth and explanations.
+- **`contextknowledge/personalprofile.md`:** Captures your technical background, working environment, and learning goals so the AI calibrates depth and pedagogy.
     
-- **`background/theory/*.md`:** Your reference theory library. The AI uses these Markdown files as your baseline of what you already know or have formalized.
+- **`background/theory/*.md`:** Your baseline theory library. The AI cross-checks target concepts against these files so already-covered theory is summarized in a table while missing theory is developed in full.
     
-- **`contextknowledge/owncontext/`:** Place a copy or branch of **your own** repository here to audit implicit assumptions, detect blind spots, or identify theory you applied in code without yet documenting in `background/theory/`.
+- **`contextknowledge/systemprompt.md`:** Instructs the LLM to output **one single, indexed Master Study Document** in English (high-school to 1st-year university level), structured around **Intuition $\rightarrow$ Step-by-Step Math Example $\rightarrow$ Applied Python Code tied to the repository**.
     
-- **`contextknowledge/othercontext/`:** Place an **external or reference** repository here to learn new techniques, patterns, and mathematical/engineering concepts through differential comparison.
+- **`contextknowledge/iterador.py`:** Scans only project-relevant files (ignoring virtual environments, `node_modules`, caches, lockfiles, images, and binary artifacts), ranks them by architectural priority, and formats clean fenced Markdown blocks (`### File: \`<rel_path>``) using smart extraction:
     
-- **`contextknowledge/systemprompt.md`:** Defines the **Context, Role, Objectives, and Constraints** so the cloud AI inventories concepts, classifies gaps (`Covered`, `Partially Covered`, `Missing / Required`), prioritizes a learning sequence, and drafts theory notes for `background/theory/`.
-    
-- **`contextknowledge/iterador.py`:** Iterates over iterable text/data files in `owncontext` or `othercontext`, formatting entries as `<path>:{"<content>"}` while applying smart sampling:
-    
-    - **Tabular files (`.csv`, `.tsv`, `.duckdb`, `.sqlite`/`.db`):** Extracts columns/schema and a small `head` sample instead of dumping full datasets.
+    1. **Priority 1 — Notebooks (`.ipynb`):** Extracts Markdown and code cells cleanly without heavy base64 outputs.
         
-    - **Dictionaries / structured configs (`.json`, etc.):** Preserves nested key structures with sampled list items (`head`-style).
+    2. **Priority 2 — Relational DBs, Tables & Dictionaries (`.duckdb`, `.sqlite`/`.db`, `.csv`, `.tsv`, `.json`, `.toml`):** Extracts table schemas and a compact `head` sample for tabular stores, and preserves nested key structures while sampling long lists and large key maps (`head`-style).
         
-    - **Notebooks (`.ipynb`):** Extracts cell types and source code/markdown cleanly without heavy image/output bloat.
+    3. **Priority 3 — Core Pipeline & Wrapper Modules (`src/**/*.py`):** Preserves full modules or automatically extracts AST signatures, constants, and docstrings when a file exceeds `--max-chars`.
         
-    - **Code & text files (`.py`, `.md`, `.sql`, `.sh`, `.ps1`, etc.):** Includes file contents up to a configurable character cap while skipping build/environment/cache folders.
+    4. **Priority 4 — Web Deployments (`apps_dash`, `apps_flask`, `apps_fapi`, `frontend/`):** Captures backend services and frontend components while excluding `node_modules` and static binary assets.
         
 
-### Step-by-Step Workflow
+### Three Ingestion Modalities (`--source`)
 
-1. **Add your baseline theory** as `*.md` files under `background/theory/`.
+`iterador.py` supports three ways to feed the target repository without manually copying files:
+
+1. **Default Context Folders (`owncontext/` or `othercontext/`):** Omit `--source` to read directly from `contextknowledge/owncontext/` (for auditing your own code) or `contextknowledge/othercontext/` (for learning from an external repository).
     
-2. **Update `contextknowledge/personalprofile.md`** if your focus or learning goals shift.
+2. **Direct Local Path (`--source /path/to/repo`):** Point directly to any local directory or project subfolder on disk.
     
-3. **Drop the target repository** into either:
-    
-    - `contextknowledge/owncontext/<repo-or-branch>/` (for your own code), or
-        
-    - `contextknowledge/othercontext/<repo-or-branch>/` (for an external repo).
-        
-4. **Generate the compact context bundle** using `iterador.py`:
+3. **Direct GitHub URL (`--source https://github.com/...`):** Pass a GitHub repository root, a specific branch (`/tree/<branch>`), or a deep subfolder URL (`/tree/<branch>/<subdir>`). `iterador.py` downloads a lightweight archive into a temporary directory (with shallow `git clone --depth 1` fallback), builds the bundle, and cleans up automatically.
+
+### CLI Usage & Options
+
+Run `iterador.py` using `.venv-core/bin/python` (so optional drivers like `duckdb` are available when inspecting `.duckdb` files):
+
 
 ```bash
-# Compare against a repository inside contextknowledge/owncontext/
+# Modality 1: Default folders (contextknowledge/owncontext or othercontext)
 .venv-core/bin/python contextknowledge/iterador.py --mode own
-
-# Compare against a repository inside contextknowledge/othercontext/
 .venv-core/bin/python contextknowledge/iterador.py --mode other
+
+# Modality 2: Direct local path (no manual copy needed)
+.venv-core/bin/python contextknowledge/iterador.py --mode own --source ~/Documents/MyProject
+
+# Modality 3: GitHub URL (repo root, branch, or specific subdirectory)
+.venv-core/bin/python contextknowledge/iterador.py --mode other --source [https://github.com/](https://github.com/)<owner>/<repo>/tree/<branch>/<subdir>
+
 ```
 
-Optional flags:
+#### Available CLI Flags
 
-- `--csv-head 8` — number of sample rows for tables/CSVs.
-    
-- `--max-chars 15000` — max characters per individual file/notebook.
-    
-- `--output path/to/bundle.md` — custom output path (defaults to `contextknowledge/context_bundle_<mode>.md`).
+|**Flag**|**Default**|**Description**|
+|---|---|---|
+|`--mode`|_(required)_|`own` / `owncontext` (audit own code) or `other` / `othercontext` (learn from external repo).|
+|`--source`|`None`|Optional local folder path or GitHub URL (`root`, `/tree/<branch>`, or `/tree/<branch>/<subdir>`).|
+|`--ignore-dir`|`[]`|Extra directory name(s) or relative path(s) to exclude. Supports comma-separated values or repeated flags (e.g., `--ignore-dir temp,persisted --ignore-dir src/legacy`).|
+|`--csv-head`|`8`|Number of sample rows extracted for `.csv`/`.tsv` files (and up to 5 rows per table in `.duckdb`/`.sqlite`).|
+|`--max-chars`|`18000`|Character budget per file before switching to structural AST summarization (for `.py`) or truncation.|
+|`--output`|`contextknowledge/context_bundle_<mode>.md`|Custom destination path for the generated Markdown bundle.|
+|`--root`|`<repo-root>`|Override repository root containing `contextknowledge/` and `background/theory/`.|
 
- 5. **Feed the generated Markdown bundle** (`contextknowledge/context_bundle_own.md` or `context_bundle_other.md`) to your cloud AI assistant to get the missing theory roadmap and draft new notes into `background/theory/`
+### Recommended Workflow
+
+1. Keep your current theory notes up to date under `background/theory/*.md` and refine `contextknowledge/personalprofile.md` when your focus changes.
+    
+2. Run `iterador.py` with the desired modality and `--ignore-dir` filters to generate `contextknowledge/context_bundle_own.md` or `context_bundle_other.md`.
+    
+3. Upload or paste the generated bundle into your cloud LLM to obtain the **Master Theory Document**, then save the resulting Markdown notes into `background/theory/` so future runs automatically recognize those topics as covered.
+
