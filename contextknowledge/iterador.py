@@ -81,11 +81,35 @@ PROJECT_CODE_EXTS = {".py", ".sql", ".ts", ".tsx", ".js", ".jsx"}
 
 def _escape_braced_content(text: str) -> str:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = normalized.replace("\\", "\\\\")
     return normalized.replace('"', '\\"')
 
 
-def _is_ignored_path(path: Path, root: Path) -> bool:
+def _parse_extra_ignored(raw_ignore_dirs: list[str] | None) -> tuple[set[str], set[str]]:
+    names: set[str] = set()
+    rel_paths: set[str] = set()
+    for raw in raw_ignore_dirs or []:
+        for token in raw.split(","):
+            cleaned = token.strip().strip("/\\").replace("\\", "/")
+            if not cleaned:
+                continue
+            if "/" in cleaned:
+                rel_paths.add(cleaned.lower())
+            else:
+                names.add(cleaned.lower())
+    return names, rel_paths
+
+
+def _is_ignored_path(
+    path: Path,
+    root: Path,
+    extra_names: set[str] | None = None,
+    extra_paths: set[str] | None = None,
+) -> bool:
     rel_parts = path.relative_to(root).parts
+    rel_parts_low = [p.lower() for p in rel_parts]
+    rel_posix_low = path.relative_to(root).as_posix().lower()
+
     if any(
         part in IGNORED_DIRS
         or part.startswith(".venv")
@@ -94,14 +118,32 @@ def _is_ignored_path(path: Path, root: Path) -> bool:
     ):
         return True
 
+    if extra_names and any(part in extra_names for part in rel_parts_low[:-1]):
+        return True
+
+    if extra_paths and any(
+        rel_posix_low == ep or rel_posix_low.startswith(ep + "/")
+        for ep in extra_paths
+    ):
+        return True
+
     name_low = path.name.lower()
-    if name_low in SUPPORT_FILENAMES or name_low.endswith((".log", ".pid", ".lock", ".whl", ".tar.gz", ".zip")):
+    if name_low in SUPPORT_FILENAMES or name_low.endswith(
+        (".log", ".pid", ".lock", ".whl", ".tar.gz", ".zip")
+    ):
         return True
     if name_low.startswith(SUPPORT_PREFIXES):
         return True
 
     # Ignore top-level/root support scripts outside src/ and notebooks/
     if len(rel_parts) == 2 and rel_parts[0].lower() == "scripts":
+        return True
+
+    # Avoid self-including contextknowledge bundles or iterator script if nested
+    if rel_posix_low in {"contextknowledge/iterador.py"} or (
+        rel_posix_low.startswith("contextknowledge/context_bundle_")
+        and rel_posix_low.endswith(".md")
+    ):
         return True
 
     return False
@@ -267,11 +309,21 @@ def _extract_project_file(path: Path, csv_head: int = 8, max_chars: int = 15000)
     return None
 
 
-def iter_project_files_to_compact_md(target_dir: Path, csv_head: int = 8, max_chars: int = 15000) -> str:
+def iter_project_files_to_compact_md(
+    target_dir: Path,
+    csv_head: int = 8,
+    max_chars: int = 15000,
+    extra_names: set[str] | None = None,
+    extra_paths: set[str] | None = None,
+) -> str:
     if not target_dir.exists():
         return f"[TARGET_DIR_NOT_FOUND: {target_dir}]"
 
-    candidates = [p for p in target_dir.rglob("*") if p.is_file() and not _is_ignored_path(p, target_dir)]
+    candidates = [
+        p
+        for p in target_dir.rglob("*")
+        if p.is_file() and not _is_ignored_path(p, target_dir, extra_names=extra_names, extra_paths=extra_paths)
+    ]
     candidates.sort(key=lambda p: _priority_rank(p.relative_to(target_dir).as_posix()))
 
     entries: list[str] = []
@@ -300,7 +352,13 @@ def collect_theory_markdowns(theory_dir: Path) -> str:
     return "\n\n---\n\n".join(parts)
 
 
-def build_bundle(repo_root: Path, mode: str, csv_head: int = 8, max_chars: int = 15000) -> str:
+def build_bundle(
+    repo_root: Path,
+    mode: str,
+    csv_head: int = 8,
+    max_chars: int = 15000,
+    ignore_dirs: list[str] | None = None,
+) -> str:
     normalized = mode.strip().lower()
     folder = "owncontext" if normalized in {"own", "owncontext"} else "othercontext"
 
@@ -310,10 +368,18 @@ def build_bundle(repo_root: Path, mode: str, csv_head: int = 8, max_chars: int =
     sysprompt_path = ck_dir / "systemprompt.md"
     theory_dir = repo_root / "background" / "theory"
 
+    extra_names, extra_paths = _parse_extra_ignored(ignore_dirs)
+
     profile_txt = profile_path.read_text(encoding="utf-8", errors="replace").strip() if profile_path.exists() else ""
     sysprompt_txt = sysprompt_path.read_text(encoding="utf-8", errors="replace").strip() if sysprompt_path.exists() else ""
     theory_txt = collect_theory_markdowns(theory_dir)
-    compact_dump = iter_project_files_to_compact_md(target_dir, csv_head=csv_head, max_chars=max_chars)
+    compact_dump = iter_project_files_to_compact_md(
+        target_dir,
+        csv_head=csv_head,
+        max_chars=max_chars,
+        extra_names=extra_names,
+        extra_paths=extra_paths,
+    )
 
     return "\n\n".join(
         [
@@ -328,9 +394,10 @@ def build_bundle(repo_root: Path, mode: str, csv_head: int = 8, max_chars: int =
             sysprompt_txt,
             (
                 "## 5. Final Prompt Directive\n"
-                f"Compare the prioritized project files from `contextknowledge/{folder}` "
-                "against the theory in `background/theory/*.md`. Identify missing or required theory "
-                "to reach the level of this repository, prioritize learning topics, and draft theory notes."
+                f"Using the profile above, compare `contextknowledge/{folder}` against `background/theory/*.md`. "
+                "Produce ONE single, indexed Master Theory Document in English (high-school to 1st-year university level) "
+                "covering all missing or under-formalized concepts, each structured with: (1) Intuition, "
+                "(2) Step-by-step Mathematical Example, and (3) Applied Python Code tied to the repository."
             ),
         ]
     ) + "\n"
@@ -344,13 +411,25 @@ def main() -> None:
     parser.add_argument("--csv-head", type=int, default=8)
     parser.add_argument("--max-chars", type=int, default=15000)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument(
+        "--ignore-dir",
+        action="append",
+        default=[],
+        help="Extra directory name(s) or relative path(s) to ignore (comma-separated or repeated).",
+    )
     args = parser.parse_args()
 
     mode_key = "own" if args.mode in {"own", "owncontext"} else "other"
     out_file = args.output or (args.root / "contextknowledge" / f"context_bundle_{mode_key}.md")
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(
-        build_bundle(args.root.resolve(), mode_key, csv_head=args.csv_head, max_chars=args.max_chars),
+        build_bundle(
+            args.root.resolve(),
+            mode_key,
+            csv_head=args.csv_head,
+            max_chars=args.max_chars,
+            ignore_dirs=args.ignore_dir,
+        ),
         encoding="utf-8",
     )
     print(f"[OK] Bundle written to: {out_file}")
