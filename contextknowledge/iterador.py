@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Project-focused compact context & prompt builder for owncontext / othercontext / local path / GitHub URL."""
+"""Project-focused compact context & sharded mosaic builder for owncontext / othercontext / local path / GitHub URL."""
 
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ IGNORED_DIRS = {
     "bin",
     "scripts",
     "__macosx",
+    ".virtual_documents",
 }
 
 IGNORED_SUFFIXES = {
@@ -139,11 +140,23 @@ EXT_TO_LANG = {
     ".db": "text",
 }
 
+SHARD_SPECS: dict[int, tuple[str, str]] = {
+    1: ("01_notebooks.md", "Notebooks (`*.ipynb`)"),
+    2: ("02_data_schemas.md", "Databases, Tables & Dictionaries (`*.duckdb`, `*.sqlite`, `*.csv`, `*.json`, `*.toml`)"),
+    3: ("03_src_core.md", "Core Pipeline Modules, Wrappers & Functions (`src/**/*.py`)"),
+    4: ("04_web_deploys.md", "Web Deployments & Frontends (`apps_dash`, `apps_flask`, `apps_fapi`, `frontend/`)"),
+    5: ("05_other_files.md", "Other Relevant Project Files"),
+}
+
 GITHUB_URL_RE = re.compile(
     r"^https?://(?:www\.)?github\.com/"
     r"(?P<owner>[^/]+)/(?P<repo>[^/#?]+?)(?:\.git)?"
     r"(?:/tree/(?P<branch>[^/]+)(?:/(?P<subpath>.*))?)?/?$"
 )
+
+
+def _sanitize_slug(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", raw.strip()).strip("._-")
 
 
 def _parse_github_url(url: str) -> tuple[str, str, str | None, str]:
@@ -157,13 +170,28 @@ def _parse_github_url(url: str) -> tuple[str, str, str | None, str]:
     return owner, repo, branch, subpath
 
 
-def _fetch_github_to_dir(url: str, staging_dir: Path) -> Path:
-    owner, repo, branch, subpath = _parse_github_url(url)
-    candidate_branches = [branch] if branch else ["main", "master"]
+def _detect_local_git_branch(path: Path) -> str | None:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        branch = res.stdout.strip()
+        return branch if branch and branch != "HEAD" else None
+    except Exception:
+        return None
+
+
+def _fetch_github_to_dir(url: str, staging_dir: Path, explicit_branch: str | None = None) -> tuple[Path, str | None]:
+    owner, repo, url_branch, subpath = _parse_github_url(url)
+    effective_branch = (explicit_branch or "").strip() or url_branch
+    candidate_branches = [effective_branch] if effective_branch else ["main", "master"]
 
     for br in candidate_branches:
         zip_url = f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{br}"
-        zip_path = staging_dir / f"{repo}-{br}.zip"
+        zip_path = staging_dir / f"{repo}-{_sanitize_slug(br)}.zip"
         try:
             req = urllib.request.Request(zip_url, headers={"User-Agent": "ContextBundle-Iterator/1.0"})
             with urllib.request.urlopen(req, timeout=30) as resp, open(zip_path, "wb") as out:
@@ -171,61 +199,93 @@ def _fetch_github_to_dir(url: str, staging_dir: Path) -> Path:
             with zipfile.ZipFile(zip_path, "r") as zf:
                 zf.extractall(staging_dir)
 
-            extracted_root = staging_dir / f"{repo}-{br}"
-            if not extracted_root.exists():
-                dirs = [d for d in staging_dir.iterdir() if d.is_dir()]
-                if not dirs:
-                    raise FileNotFoundError("Extracted ZIP archive contained no directories.")
-                extracted_root = dirs[0]
+            dirs = [d for d in staging_dir.iterdir() if d.is_dir()]
+            if not dirs:
+                raise FileNotFoundError("Extracted ZIP archive contained no directories.")
+            extracted_root = dirs[0]
 
             target = extracted_root / subpath if subpath else extracted_root
             if not target.exists():
                 raise FileNotFoundError(f"Subpath '{subpath}' not found in {owner}/{repo}@{br}")
-            return target
+            return target, br
         except Exception:
             if zip_path.exists():
                 zip_path.unlink()
-            if branch:
+            if effective_branch:
                 break
 
     # Fallback: shallow git clone (handles custom default branches or SSH/credential helpers)
     clone_dir = staging_dir / repo
     cmd = ["git", "clone", "--depth", "1"]
-    if branch:
-        cmd.extend(["--branch", branch])
+    if effective_branch:
+        cmd.extend(["--branch", effective_branch])
     cmd.extend([f"https://github.com/{owner}/{repo}.git", str(clone_dir)])
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
+    detected_br = effective_branch or _detect_local_git_branch(clone_dir)
     target = clone_dir / subpath if subpath else clone_dir
     if not target.exists():
         raise FileNotFoundError(f"Subpath '{subpath}' not found after cloning {url}")
-    return target
+    return target, detected_br
+
+
+def _derive_target_slug(
+    source: str | None,
+    default_dir: Path,
+    resolved_branch: str | None = None,
+) -> str:
+    """Builds 'context<FolderName>' or 'context<FolderName>_<Branch>'."""
+    if not source:
+        subdirs = [d.name for d in default_dir.iterdir() if d.is_dir() and not d.name.startswith(".")] if default_dir.exists() else []
+        raw_name = subdirs[0] if len(subdirs) == 1 else default_dir.name
+    elif source.strip().startswith(("http://", "https://")):
+        _, repo, _, subpath = _parse_github_url(source.strip())
+        raw_name = Path(subpath).name if subpath else repo
+    else:
+        raw_name = Path(source.strip()).expanduser().resolve().name
+
+    base_slug = _sanitize_slug(raw_name) or "project"
+    branch_slug = _sanitize_slug(resolved_branch) if resolved_branch else ""
+    return f"context{base_slug}_{branch_slug}" if branch_slug else f"context{base_slug}"
 
 
 @contextmanager
-def resolve_target_source(source: str | None, default_dir: Path) -> Iterator[tuple[Path, str]]:
+def resolve_target_source(
+    source: str | None,
+    default_dir: Path,
+    branch: str | None = None,
+) -> Iterator[tuple[Path, str, str, str | None]]:
     """
-    Resolves --source from:
+    Resolves --source and --branch from:
       1) None -> default local folder (owncontext / othercontext)
-      2) Local filesystem path
-      3) GitHub URL (repo root, /tree/<branch>, or /tree/<branch>/<subpath>)
-    Yields (resolved_path, display_label) and cleans up temporary downloads automatically.
+      2) Local filesystem path (auto-detects active git branch if --branch not given)
+      3) GitHub URL (uses --branch if provided, else URL branch, else default repo branch)
+    Yields (resolved_path, display_label, context_folder_name, resolved_branch).
     """
+    explicit_branch = (branch or "").strip() or None
+
     if not source:
-        yield default_dir, default_dir.name
+        detected_br = explicit_branch or (_detect_local_git_branch(default_dir) if default_dir.exists() else None)
+        folder_slug = _derive_target_slug(None, default_dir, resolved_branch=detected_br)
+        yield default_dir, default_dir.name, folder_slug, detected_br
         return
 
     cleaned = source.strip()
     if cleaned.startswith(("http://", "https://")):
         with tempfile.TemporaryDirectory(prefix="ck_gh_") as tmp:
-            resolved = _fetch_github_to_dir(cleaned, Path(tmp))
-            yield resolved, cleaned
+            resolved, resolved_br = _fetch_github_to_dir(cleaned, Path(tmp), explicit_branch=explicit_branch)
+            folder_slug = _derive_target_slug(cleaned, default_dir, resolved_branch=resolved_br)
+            label = f"{cleaned} (branch: {resolved_br})" if resolved_br else cleaned
+            yield resolved, label, folder_slug, resolved_br
         return
 
     local_path = Path(cleaned).expanduser().resolve()
     if not local_path.exists():
         raise FileNotFoundError(f"Local source path does not exist: {local_path}")
-    yield local_path, str(local_path)
+    resolved_br = explicit_branch or _detect_local_git_branch(local_path)
+    folder_slug = _derive_target_slug(cleaned, default_dir, resolved_branch=resolved_br)
+    label = f"{local_path} (branch: {resolved_br})" if resolved_br else str(local_path)
+    yield local_path, label, folder_slug, resolved_br
 
 
 def _parse_extra_ignored(raw_ignore_dirs: list[str] | None) -> tuple[set[str], set[str]]:
@@ -276,13 +336,11 @@ def _is_ignored_path(
     if name_low.startswith(SUPPORT_PREFIXES):
         return True
 
-    # Ignore top-level/root support scripts outside src/ and notebooks/
     if len(rel_parts) == 2 and rel_parts_low[0] == "scripts":
         return True
 
-    # Avoid self-including contextknowledge bundles or iterator script if nested
     if name_low == "iterador.py" or (
-        name_low.startswith("context_bundle_") and name_low.endswith(".md")
+        name_low.startswith(("context_bundle_", "00_master_context")) and name_low.endswith(".md")
     ):
         return True
 
@@ -290,13 +348,6 @@ def _is_ignored_path(
 
 
 def _priority_rank(rel_posix: str) -> tuple[int, str]:
-    """
-    1: notebooks (*.ipynb)
-    2: databases & dictionaries/tables (*.duckdb, *.sqlite, *.csv, *.json, *.toml)
-    3: src wrappers, pipelines & core functions
-    4: web deploys (apps_dash, apps_flask, apps_fapi, app/, frontend/)
-    5: other project files
-    """
     low = rel_posix.lower()
     suffix = Path(low).suffix
 
@@ -304,15 +355,15 @@ def _priority_rank(rel_posix: str) -> tuple[int, str]:
         return (1, low)
     if suffix in DB_EXTS or suffix in CSV_EXTS or suffix in DICT_EXTS:
         return (2, low)
-    if low.startswith("src/") and any(
-        k in low for k in ("pipeline", "wrapper", "step", "path", "db", "artifact", "service", "model")
-    ):
-        return (3, low)
     if any(
         k in low
         for k in ("apps_dash", "apps_flask", "apps_fapi", "/app/", "frontend/", "dashboard", "api/")
     ):
         return (4, low)
+    if low.startswith("src/") and any(
+        k in low for k in ("pipeline", "wrapper", "step", "path", "db", "artifact", "service", "model")
+    ):
+        return (3, low)
     if low.startswith("src/"):
         return (3, low)
     return (5, low)
@@ -445,7 +496,14 @@ def _format_db_head(path: Path, head_rows: int = 5) -> str:
 
 
 def _format_notebook(path: Path, max_chars: int = 18000) -> str:
-    nb = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return "[EMPTY_NOTEBOOK_FILE]"
+    try:
+        nb = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return f"[INVALID_NOTEBOOK_JSON: {exc}]"
+
     chunks: list[str] = []
     for i, cell in enumerate(nb.get("cells", [])):
         ctype = cell.get("cell_type", "unknown")
@@ -518,35 +576,6 @@ def _extract_project_file(path: Path, csv_head: int = 8, max_chars: int = 18000)
     return None
 
 
-def iter_project_files_to_compact_md(
-    target_dir: Path,
-    csv_head: int = 8,
-    max_chars: int = 18000,
-    extra_names: set[str] | None = None,
-    extra_paths: set[str] | None = None,
-) -> str:
-    if not target_dir.exists():
-        return f"[TARGET_DIR_NOT_FOUND: {target_dir}]"
-
-    candidates = [
-        p
-        for p in target_dir.rglob("*")
-        if p.is_file() and not _is_ignored_path(p, target_dir, extra_names=extra_names, extra_paths=extra_paths)
-    ]
-    candidates.sort(key=lambda p: _priority_rank(p.relative_to(target_dir).as_posix()))
-
-    blocks: list[str] = []
-    for file_path in candidates:
-        content = _extract_project_file(file_path, csv_head=csv_head, max_chars=max_chars)
-        if content is None:
-            continue
-        rel_posix = file_path.relative_to(target_dir).as_posix()
-        lang = EXT_TO_LANG.get(file_path.suffix.lower(), "text")
-        blocks.append(f"### File: `{rel_posix}`\n```{lang}\n{content}\n```")
-
-    return "\n\n".join(blocks) if blocks else "[NO_PROJECT_FILES_FOUND]"
-
-
 def collect_theory_markdowns(theory_dir: Path) -> str:
     if not theory_dir.exists():
         return "[NO background/theory DIRECTORY FOUND]"
@@ -561,14 +590,17 @@ def collect_theory_markdowns(theory_dir: Path) -> str:
     return "\n\n---\n\n".join(parts)
 
 
-def build_bundle(
+def generate_context_bundle(
     repo_root: Path,
     mode: str,
     source: str | None = None,
+    branch: str | None = None,
+    bundle_mode: str = "sharded",
     csv_head: int = 8,
     max_chars: int = 18000,
     ignore_dirs: list[str] | None = None,
-) -> str:
+    output_dir: Path | None = None,
+) -> Path:
     normalized = mode.strip().lower()
     folder = "owncontext" if normalized in {"own", "owncontext"} else "othercontext"
 
@@ -584,40 +616,122 @@ def build_bundle(
     sysprompt_txt = sysprompt_path.read_text(encoding="utf-8", errors="replace").strip() if sysprompt_path.exists() else ""
     theory_txt = collect_theory_markdowns(theory_dir)
 
-    with resolve_target_source(source, default_target_dir) as (target_dir, source_label):
-        compact_dump = iter_project_files_to_compact_md(
-            target_dir,
-            csv_head=csv_head,
-            max_chars=max_chars,
-            extra_names=extra_names,
-            extra_paths=extra_paths,
-        )
+    with resolve_target_source(source, default_target_dir, branch=branch) as (
+        target_dir,
+        source_label,
+        context_folder_name,
+        resolved_branch,
+    ):
+        if not target_dir.exists():
+            raise FileNotFoundError(f"Target directory not found: {target_dir}")
 
-    return "\n\n".join(
-        [
-            f"# Project Context Bundle (`{folder}`)",
-            "## 1. Personal Profile",
-            profile_txt,
-            "## 2. Reference Theory (`background/theory/*.md`)",
-            theory_txt,
-            f"## 3. Prioritized Project Files (`{source_label}`)",
-            compact_dump,
-            "## 4. System Prompt",
-            sysprompt_txt,
-            (
-                "## 5. Final Prompt Directive\n"
-                f"Using the profile above, compare `{source_label}` against `background/theory/*.md`. "
-                "Produce ONE single, indexed Master Theory Document in English (high-school to 1st-year university level) "
-                "covering all missing or under-formalized concepts, each structured with: (1) Intuition, "
-                "(2) Step-by-step Mathematical Example, and (3) Applied Python Code tied to the repository."
-            ),
+        out_folder = output_dir or (ck_dir / context_folder_name)
+        out_folder.mkdir(parents=True, exist_ok=True)
+
+        candidates = [
+            p
+            for p in target_dir.rglob("*")
+            if p.is_file() and not _is_ignored_path(p, target_dir, extra_names=extra_names, extra_paths=extra_paths)
         ]
-    ) + "\n"
+        candidates.sort(key=lambda p: _priority_rank(p.relative_to(target_dir).as_posix()))
+
+        grouped: dict[int, list[str]] = {rank: [] for rank in SHARD_SPECS}
+        grouped_files: dict[int, list[str]] = {rank: [] for rank in SHARD_SPECS}
+
+        for file_path in candidates:
+            rel_posix = file_path.relative_to(target_dir).as_posix()
+            rank, _ = _priority_rank(rel_posix)
+            content = _extract_project_file(file_path, csv_head=csv_head, max_chars=max_chars)
+            if content is None:
+                continue
+            lang = EXT_TO_LANG.get(file_path.suffix.lower(), "text")
+            grouped[rank].append(f"### File: `{rel_posix}`\n```{lang}\n{content}\n```")
+            grouped_files[rank].append(rel_posix)
+
+        branch_tag = f" · branch `{resolved_branch}`" if resolved_branch else ""
+
+        if bundle_mode == "single":
+            all_blocks = [blk for rank in sorted(SHARD_SPECS) for blk in grouped[rank]]
+            compact_dump = "\n\n".join(all_blocks) if all_blocks else "[NO_PROJECT_FILES_FOUND]"
+            single_file = out_folder / "00_FULL_BUNDLE.md"
+            single_content = "\n\n".join(
+                [
+                    f"# Project Context Bundle (`{out_folder.name}` · `{folder}`{branch_tag})",
+                    "## 1. Personal Profile",
+                    profile_txt,
+                    "## 2. Reference Theory (`background/theory/*.md`)",
+                    theory_txt,
+                    f"## 3. Prioritized Project Files (`{source_label}`)",
+                    compact_dump,
+                    "## 4. System Prompt",
+                    sysprompt_txt,
+                    (
+                        "## 5. Final Prompt Directive\n"
+                        f"Using the profile above, compare `{source_label}` against `background/theory/*.md`. "
+                        "Produce ONE single, indexed Master Theory Document in English (high-school to 1st-year university level) "
+                        "covering all missing or under-formalized concepts, each structured with: (1) Intuition, "
+                        "(2) Step-by-step Mathematical Example, and (3) Applied Python Code tied to the repository."
+                    ),
+                ]
+            ) + "\n"
+            single_file.write_text(single_content, encoding="utf-8")
+            return single_file
+
+        # Sharded mosaic mode (default): 00_MASTER_CONTEXT.md + 01..05 priority shards
+        manifest_lines: list[str] = []
+        for rank in sorted(SHARD_SPECS):
+            shard_filename, shard_desc = SHARD_SPECS[rank]
+            blocks = grouped[rank]
+            shard_path = out_folder / shard_filename
+            if not blocks:
+                if shard_path.exists():
+                    shard_path.unlink()
+                continue
+
+            shard_body = (
+                f"# Shard `{shard_filename}` — Priority {rank}: {shard_desc}\n"
+                f"**Source:** `{source_label}` | **Parent Node:** `00_MASTER_CONTEXT.md`\n\n"
+                + "\n\n".join(blocks)
+                + "\n"
+            )
+            shard_path.write_text(shard_body, encoding="utf-8")
+            line_count = shard_body.count("\n")
+            file_preview = ", ".join(f"`{f}`" for f in grouped_files[rank][:6])
+            if len(grouped_files[rank]) > 6:
+                file_preview += f", ... (+{len(grouped_files[rank]) - 6} more)"
+            manifest_lines.append(
+                f"1. **`{shard_filename}`** — {shard_desc} ({len(blocks)} files, ~{line_count} lines)\n"
+                f"   - Key files: {file_preview}"
+            )
+
+        master_file = out_folder / "00_MASTER_CONTEXT.md"
+        master_content = "\n\n".join(
+            [
+                f"# Master Context Node (`{out_folder.name}` · `{folder}`{branch_tag})",
+                "## 1. Personal Profile",
+                profile_txt,
+                "## 2. Reference Theory (`background/theory/*.md`)",
+                theory_txt,
+                f"## 3. Priority-Ordered Context Shards (`{source_label}`)",
+                "\n".join(manifest_lines) if manifest_lines else "[NO_PROJECT_FILES_FOUND]",
+                "## 4. System Prompt",
+                sysprompt_txt,
+                (
+                    "## 5. Final Prompt Directive\n"
+                    f"Using this Master Node (`00_MASTER_CONTEXT.md`) and its priority-ordered shards (`01_notebooks.md` .. `05_other_files.md`), "
+                    f"compare `{source_label}` against `background/theory/*.md`. Produce ONE single, indexed Master Theory Document "
+                    "in English (high-school to 1st-year university level) covering all missing or under-formalized concepts, "
+                    "each structured with: (1) Intuition, (2) Step-by-step Mathematical Example, and (3) Applied Python Code tied to the repository."
+                ),
+            ]
+        ) + "\n"
+        master_file.write_text(master_content, encoding="utf-8")
+        return out_folder
 
 
 def main() -> None:
     root_default = Path(__file__).resolve().parent.parent
-    parser = argparse.ArgumentParser(description="Generate compact project-only Markdown bundle.")
+    parser = argparse.ArgumentParser(description="Generate priority-ordered context mosaic or single Markdown bundle.")
     parser.add_argument("--mode", choices=["own", "other", "owncontext", "othercontext"], required=True)
     parser.add_argument(
         "--source",
@@ -625,10 +739,22 @@ def main() -> None:
         default=None,
         help="Optional local folder path or GitHub URL (root, /tree/<branch>, or /tree/<branch>/<subdir>).",
     )
+    parser.add_argument(
+        "--branch",
+        type=str,
+        default=None,
+        help="Optional branch name override (used for GitHub fetch and context<Repo>_<Branch> output folder).",
+    )
+    parser.add_argument(
+        "--bundle-mode",
+        choices=["sharded", "single"],
+        default="sharded",
+        help="Output as 'sharded' mosaic (00_MASTER_CONTEXT.md + 01..05 shards) or 'single' file.",
+    )
     parser.add_argument("--root", type=Path, default=root_default)
     parser.add_argument("--csv-head", type=int, default=8)
     parser.add_argument("--max-chars", type=int, default=18000)
-    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--output-dir", type=Path, default=None, help="Optional custom output directory.")
     parser.add_argument(
         "--ignore-dir",
         action="append",
@@ -638,20 +764,18 @@ def main() -> None:
     args = parser.parse_args()
 
     mode_key = "own" if args.mode in {"own", "owncontext"} else "other"
-    out_file = args.output or (args.root / "contextknowledge" / f"context_bundle_{mode_key}.md")
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(
-        build_bundle(
-            args.root.resolve(),
-            mode_key,
-            source=args.source,
-            csv_head=args.csv_head,
-            max_chars=args.max_chars,
-            ignore_dirs=args.ignore_dir,
-        ),
-        encoding="utf-8",
+    result_path = generate_context_bundle(
+        args.root.resolve(),
+        mode_key,
+        source=args.source,
+        branch=args.branch,
+        bundle_mode=args.bundle_mode,
+        csv_head=args.csv_head,
+        max_chars=args.max_chars,
+        ignore_dirs=args.ignore_dir,
+        output_dir=args.output_dir,
     )
-    print(f"[OK] Bundle written to: {out_file}")
+    print(f"[OK] Context mosaic generated at: {result_path}")
 
 
 if __name__ == "__main__":
