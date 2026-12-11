@@ -5,3 +5,11 @@ __pycache__/
 .cache/
 .jupyterlab.log
 .jupyter.pid
+
+# ContextKnowledge generated bundles & personal snapshots
+contextknowledge/context*/
+contextknowledge/context_bundle_*.md
+contextknowledge/owncontext/*
+!contextknowledge/owncontext/.gitkeep
+contextknowledge/othercontext/*
+!contextknowledge/othercontext/.gitkeep
